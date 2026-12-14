@@ -169,7 +169,27 @@ curl -o cover.jpg http://127.0.0.1:8790/cover # 取当前封面
 
 配置：`%LOCALAPPDATA%\NCMPlugin\broadcast.json`（`enable` / `port` / `bind`）。
 
-### 3.5 开发：DevTools
+### 3.5 关闭自动更新
+
+在线升级会覆盖注入点（3.1.42 → 3.1.45 就导致 `LoadByUrl` RVA 失效）。框架内置四层拦截：
+
+| 层 | 做法 | 默认 |
+|---|---|---|
+| ① 锁更新器 | 独占持有 `update\orpheus_install.exe`，更新器无法覆盖/执行 | ✅ 开 |
+| ② 改版本号 | 把 `orpheus_install.versoninfo` 写成当前版本，判定为「已最新」 | ✅ 开 |
+| ③ 目录 ACL | 禁止写入 `update\` 目录（需管理员） | 关 |
+| ④ hosts | 屏蔽下载 CDN（需管理员，会影响正常播放） | 关 |
+
+配置：`%LOCALAPPDATA%\NCMPlugin\no-update.json`
+
+```json
+{ "enabled": true, "layer1_lock": true, "layer2_version": true,
+  "layer3_acl": false, "layer4_hosts": false }
+```
+
+> 想升级时把 `enabled` 改成 `false` 再装新版本，否则安装器会被自己锁住。
+
+### 3.6 开发：DevTools
 
 ```bat
 tools\start-with-devtools.cmd

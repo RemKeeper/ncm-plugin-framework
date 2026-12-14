@@ -24,6 +24,7 @@
 #include "probe_server.h"
 #include "bcast.h"
 #include "pet_hook.h"
+#include "updater.h"
 #include "devtools.h"
 #include "plugins.h"
 #include "host.h"
@@ -219,6 +220,10 @@ static unsigned __stdcall worker(void *arg)
         /* ★ 资源链 hook 必须尽早装：页面可能在角色判定之前就加载完了。 */
         /* 页面回传通道：尽早起，页面加载后就能上报 */
         ncm_probe_server_start();
+
+        /* ★ 关闭自动更新：放在这里（无条件 + worker 早期），不依赖 role 判定与 tick。
+         *   更新拦截必须在任何更新器动作之前完成，越早越好。 */
+        ncm_updater_install();
 
         if (!resdump_installed) {
             resdump_installed = 1;
