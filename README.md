@@ -162,10 +162,25 @@ pwsh -File tools\fetch-pet-assets.ps1
 把当前播放的封面/歌词/播放状态用 SSE 推到局域网（协议对齐 go-musicfox）：
 
 ```bash
-curl http://127.0.0.1:38021/bcast-port        # 查实际端口，默认 8790
-curl -N http://127.0.0.1:8790/events          # 订阅事件流
-curl -o cover.jpg http://127.0.0.1:8790/cover # 取当前封面
+curl http://127.0.0.1:38021/bcast-port          # 查实际端口，默认 8790
+curl -N http://127.0.0.1:8790/events            # 订阅事件流
+curl -o cover.jpg http://127.0.0.1:8790/cover   # 取当前封面
+curl http://127.0.0.1:8790/lyric               # 取当前歌曲完整歌词（JSON）
 ```
+
+SSE 的 `nowplaying` 每帧额外带 `lyricUrl`（`/lyric?v=N`）与 `song.coverUrl`
+（`/cover?v=N`，带版本号，切歌后 URL 会变，客户端不会命中旧图缓存）；
+`/cover` 响应头为 `Cache-Control: no-store`。
+
+歌词来源优先级：
+1. **宿主自己的 xeapi 歌词响应**（`interfacepc.music.163.com/xeapi/song/lyric/v1`，与界面同源）——
+   载荷会拦截并解析混合格式（`{"t":毫秒,"c":[{"tx":...}]}` + 普通 LRC 行），翻译取 `tlyric`、逐字取 `yrc`；
+2. 界面 DOM 歌词（带切歌新鲜度校验，避免把上一首误当本曲）；
+3. 自己拉取的 `/api/song/lyric`（过滤空行后作兜底）；
+4. 本曲历史 DOM 缓存。
+
+> 只有主窗口（`app.html`）运行投送插件。桌宠等子窗口的 player 为空，之前会与主窗口交替推送空快照（实测 4/10 帧为空）。
+> 另：`%LOCALAPPDATA%\NCMPlugin\data\player\cache.json` 会缓存「歌名+歌手 → songId」与元信息/封面，供重启后暂停状态下兜底播报。
 
 配置：`%LOCALAPPDATA%\NCMPlugin\broadcast.json`（`enable` / `port` / `bind`）。
 
@@ -329,7 +344,9 @@ ncm.onDispose(() => el.remove());   // 卸载/重载时清理
 | 日志 | `ncm.log(level, msg)` → console + 落盘 |
 | 事件 | `ncm.on/off/emit`、`ncm.onDispose(fn)` |
 | 文件 | `ncm.fs.readText/writeText/list/stat/remove/readTextAsync` |
-| 播放 | `ncm.player.current()`、`getProgress()`、`control.{play,pause,next,prev,isPlaying}` |
+| 播放 | `ncm.player.current()`、`getProgress()`、`control.{play,pause,next,prev,isPlaying}`、`songId()` |
+| 主动拉取 | `ncm.player.refresh()`、`fetchSong(id?)`、`fetchLyric(id?)`、`fetchCover(size?)`（均返回 Promise） |
+| 事件 | `ncm.player.on('song' \| 'track' \| 'lyric' \| 'line' \| 'progress', cb)` |
 | 界面 | `ncm.ui.el(tag, style, text)`、`ncm.ui.mount(el)`、`ncm.ui.toast(msg)` |
 | 原生 | `ncm.native.call(name, cb, args)` |
 | 应用 | `ncm.app.isMainWindow`、`ncm.app.ncmVersion` |
@@ -339,15 +356,26 @@ ncm.onDispose(() => el.remove());   // 卸载/重载时清理
 ```js
 {
   song:    { id, name, artist, album, durationMs },
-  lyric:   { lines: [{ t, text, translation }], index, current },
+  lyric:   { lines: [{ t, text, translation, words? }], index, current },
   cover:   'https://…',
   audio:   { songId, url, quality, bitrate },
   progress:{ playedTime, at, playing }
 }
 ```
 
-歌曲与歌词走原生接口（`playId` → `api/v3/song/detail` → `api/song/lyric`），
-不依赖界面是否打开了歌词页。
+主动拉取示例（切歌时同步最新歌词与封面）：
+
+```js
+const snap = await ncm.player.refresh();     // 拉元信息+歌词，返回最新快照
+const lyr  = await ncm.player.fetchLyric();  // { songId, lines, source: 'native'|'xeapi'|'none' }
+const meta = await ncm.player.fetchSong();   // { name, artists, album, cover, metaOk, … }
+const cover= await ncm.player.fetchCover(512); // orpheus://cache 包裹的封面 URL
+```
+
+- 歌词每条可能带 `words: [{ startMs, endMs, text }]`（YRC 逐字，已对齐到 LRC 行时间）
+- `on('track')` 在「可信 songId 变化」时立即触发（比 `'song'` 更及时，`'song'` 依赖 DOM 文本）
+- 歌词来源优先级：宿主 xeapi 拦截（同界面）→ DOM → `/api/song/lyric` 兜底；按 songId 对齐并过滤空行
+- 歌曲与歌词走原生接口（`playId` → `api/v3/song/detail` → `/api/song/lyric`），不依赖界面是否打开歌词页
 
 ### 5.4 读写自己的数据
 

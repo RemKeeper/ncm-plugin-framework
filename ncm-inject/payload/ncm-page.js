@@ -1264,7 +1264,10 @@
             args && args[0] && args[0].url) {
           window.__NFHITS__.fetch++;
           var url = String(args[0].url);
-          if (/\/api\/song\/(detail|lyric)/.test(url)) {
+          if (/\/api\/song\/(detail|lyric)/.test(url) ||
+              url.indexOf('/xeapi/song/lyric') >= 0 ||
+              url.indexOf('/xeapi/resource/commentInfo/list') >= 0 ||
+              url.indexOf('/xeapi/vip-rights/emotion/audio/effect/get') >= 0) {
             window.__NFHITS__.hit++;
             window.__NFHITS__.lastUrl = url.slice(0, 90);
             var wrapped = function (v) {
@@ -1314,7 +1317,7 @@
 
   var listeners = { song: [], lyric: [], line: [], progress: [] };
   var overrides = { lyric: null, cover: null };
-  var last = { songKey: '', lyricKey: '', lineIdx: -2 };
+  var last = { songKey: '', lyricKey: '', lineIdx: -2, trackId: '' };
 
   function txt(el) { return el ? (el.innerText || el.textContent || '') : ''; }
 
@@ -1354,7 +1357,7 @@
 
   /* LRC 解析："[mm:ss.mmm]文本"，支持一行多个时间戳，跳过 [by:]/[ti:] 等元信息 */
   function parseLrc(text) {
-    var out = [], seen = {};
+    var out = [];
     if (!text) return out;
     String(text).split(/\r?\n/).forEach(function (line) {
       var times = [], re = /\[(\d{1,3}):(\d{1,2})[.:](\d{1,3})\]/g, m;
@@ -1364,9 +1367,16 @@
       }
       if (!times.length) return;
       var txt = line.replace(/\[[^\]]*\]/g, '').trim();
+      /* ★ 过滤文本为空的歌词行。
+       *   实测同一首歌：LRC 78 行（其中 13 行是空文本的"过场"），
+       *   而宿主界面 DOM 只渲染 65 行、YRC 也是 65 行。
+       *   以前保留空行会让 DOM 来源与原生来源的行号整体错位最多 13 行，
+       *   推送出去的歌词"当前行"与界面不一致。统一丢弃空行后两边一致。
+       *
+       * ★ 不再按时间戳去重：同一时间戳多行是合法的（实测 00:00.000 同时有
+       *   "作词/作曲/首句歌词" 三行），去重会丢行并把翻译挂错。 */
+      if (!txt) return;
       times.forEach(function (ms) {
-        if (seen[ms] !== undefined) return;
-        seen[ms] = out.length;
         out.push({ startMs: ms, text: txt, translation: '' });
       });
     });
@@ -1380,13 +1390,247 @@
     if (!tl.length) return lines;
     var map = {};
     tl.forEach(function (x) { map[x.startMs] = x.text; });
-    lines.forEach(function (l) {
-      if (map[l.startMs] !== undefined) l.translation = map[l.startMs];
+    /* 同一时间戳有多行时（作词/作曲/首句），翻译属于**最后一行**（真正的歌词行），
+     * 不能挂到前面的制作信息上。 */
+    var lastIdx = {};
+    lines.forEach(function (l, i) { lastIdx[l.startMs] = i; });
+    lines.forEach(function (l, i) {
+      if (lastIdx[l.startMs] === i && map[l.startMs] !== undefined) l.translation = map[l.startMs];
     });
     return lines;
   }
 
+  /* ── YRC 逐字歌词（`/api/song/lyric?...&yv=1` 的 yrc 字段）─────────────
+   * 格式：[行开始ms,行时长ms](词开始ms,词时长ms,0)词(…）……
+   * 实测这一首：YRC 65 行 = LRC 过滤空行后的 65 行，但行起始时间比 LRC 早
+   * 0~1.5 秒（YRC 更接近实际发声，而宿主界面用的是 LRC 行时间）。
+   * 为了和界面高亮保持一致，行时间仍用 LRC；word 的时间减去(行偏移)对齐到 LRC 行。 */
+  function parseYrc(text) {
+    var out = [];
+    if (!text) return out;
+    String(text).split(/\r?\n/).forEach(function (line) {
+      var m = line.match(/^\[(\d+),(\d+)\](.*)$/);
+      if (!m) return;
+      var startMs = parseInt(m[1], 10) || 0;
+      var durMs = parseInt(m[2], 10) || 0;
+      var body = m[3], words = [], re = /\((\d+),(\d+),\d+\)([^\(]*)/g, wm;
+      while ((wm = re.exec(body))) {
+        if (!wm[3]) continue;
+        words.push({
+          startMs: parseInt(wm[1], 10) || 0,
+          endMs: (parseInt(wm[1], 10) || 0) + (parseInt(wm[2], 10) || 0),
+          text: wm[3]
+        });
+      }
+      var txt = words.map(function (w) { return w.text; }).join('').trim();
+      out.push({ startMs: startMs, durMs: durMs, text: txt, words: words });
+    });
+    return out;
+  }
+
+  function normLyricText(s) {
+    return String(s || '').replace(/\s+/g, '').replace(/[：:]/g, ':').trim();
+  }
+
+  function attachYrcWords(lines, yrcText) {
+    if (!yrcText || !lines || !lines.length) return lines;
+    var yl = parseYrc(yrcText);
+    if (!yl.length) return lines;
+    for (var i = 0; i < lines.length && i < yl.length; i++) {
+      var y = yl[i], l = lines[i];
+      if (!y.words || !y.words.length) continue;
+      if (normLyricText(y.text) !== normLyricText(l.text)) continue;  /* 文本对不上就不挂，避免错行 */
+      var off = l.startMs - y.startMs;                               /* 对齐到 LRC 行时间 */
+      l.words = y.words.map(function (w) {
+        return { startMs: w.startMs + off, endMs: w.endMs + off, text: w.text };
+      });
+    }
+    return lines;
+  }
+
+  /* 统一从 /api/song/lyric 响应构造歌词行（LRC 行时间 + 翻译 + 可选 YRC 逐字） */
+  function lyricFromResponse(o) {
+    var lines = parseLrc(o && o.lrc && o.lrc.lyric);
+    if (o && o.yrc && o.yrc.lyric) attachYrcWords(lines, o.yrc.lyric);
+    if (o && o.tlyric && o.tlyric.lyric) lines = mergeTranslation(lines, o.tlyric.lyric);
+    return lines;
+  }
+
+  /* ── xeapi/song/lyric/v1 响应解析（宿主界面用的就是这份数据）──────────
+   * 实测宿主切歌时请求：
+   *   interfacepc.music.163.com/xeapi/song/lyric/v1      (POST，参数加密)
+   * 同一批请求还包含 xeapi/resource/commentInfo/list，其 data[0].resourceId
+   * 就是这个响应所属的歌曲 id（vip-rights 响应里的 data[0].song_id 同理）。
+   * 响应 lrc.lyric 是混合格式：
+   *   {"t": 0, "c": [{"tx": "作词: "}, {"tx": "李星月"}]}    ← JSON 行（单位 ms，可达负值）
+   *   [00:04.163]编曲：王景（零小七）                          ← 普通 LRC 行
+   * 文本 = c[].tx 拼接。DOM 里显示的就是这个。
+   * 直接拦截宿主响应并优先使用，比我们自己请求 /api/song/lyric 更准确
+   * （实测同一首歌两边文本/行数都可能不同 → 才导致"播放歌词 ≠ 推送歌词"）。 */
+  function parseXeapiLrc(text) {
+    var out = [];
+    if (!text) return out;
+    String(text).split(/\r?\n/).forEach(function (line) {
+      var t = line.trim();
+      if (!t) return;
+      if (t.charAt(0) === '{') {
+        try {
+          var o = JSON.parse(t);
+          var ms = (typeof o.t === 'number') ? Math.round(o.t) : (parseInt(o.t, 10) || 0);
+          var parts = [];
+          if (o.c && o.c.length) o.c.forEach(function (c) { if (c && c.tx) parts.push(String(c.tx)); });
+          /* 宿主把每个片段渲染成内联节点，浏览器排版时会在片段间补一个空格并折叠
+           * （实测 "邵钎" + "/" + "Loc du" → DOM 显示 "邵钎 / Loc du"）。这里照做。 */
+          var txt = parts.join(' ').replace(/\s+/g, ' ').trim();
+          if (txt) out.push({ startMs: ms, text: txt, translation: '' });
+        } catch (e) {}
+        return;
+      }
+      parseLrc(t).forEach(function (p) { out.push(p); });
+    });
+    out.sort(function (a, b) { return a.startMs - b.startMs; });
+    return out;
+  }
+
+  function lyricFromXeapi(o) {
+    if (!o || !o.lrc || !o.lrc.lyric) return [];
+    var lines = parseXeapiLrc(o.lrc.lyric);
+    if (!lines.length) return lines;
+    if (o.yrc && o.yrc.lyric) attachYrcWords(lines, o.yrc.lyric);
+    if (o.tlyric && o.tlyric.lyric) lines = mergeTranslation(lines, o.tlyric.lyric);
+    return lines;
+  }
+
   var metaCache = {};   /* songId -> { name, artists, album, cover, durationMs, lines, metaOk, lyricOk, at } */
+
+  /* ── 本机元信息缓存（经原生 /fs 落盘）──────────────────────────────────
+   * 注意：NCM 页面里 localStorage 在重启后不保留（实测写入后重启读回 null），
+   * 所以用原生 /fs 存到 %LOCALAPPDATA%\NCMPlugin\data\player\cache.json。
+   * 用途：应用重启后若处于暂停状态，宿主不会下发 playId，搜索接口又可能 405，
+   * 此时用「歌名+歌手 → songId」的本地缓存解析出当前歌曲，并把上次的元信息
+   * （尤其封面）先顶上，避免 SSE 变成 id=0 / 无封面。 */
+  var PLAYER_CACHE_URL = 'http://127.0.0.1:38021/fs/';
+  var playerCache = { songIdMap: {}, meta: {} };
+  var cacheLoaded = false, cacheDirty = false, persistTimer = null;
+  var mainDoc = (function () {
+    try {
+      var p = String(location.pathname || '').toLowerCase();
+      var h = String(location.href || '').toLowerCase();
+      return p.indexOf('subapp.html') < 0 && h.indexOf('route=') < 0;
+    } catch (e) { return true; }
+  })();
+
+  (function loadPlayerCache() {
+    try {
+      fetch(PLAYER_CACHE_URL + 'read?path=player/cache.json', { cache: 'no-store' })
+        .then(function (r) { return r.text(); })
+        .then(function (t) {
+          try {
+            var o = JSON.parse(t || '{}');
+            if (o && o.songIdMap) {
+              for (var k in o.songIdMap) if (!playerCache.songIdMap[k]) playerCache.songIdMap[k] = o.songIdMap[k];
+            }
+            if (o && o.meta) {
+              for (var m in o.meta) if (!playerCache.meta[m]) playerCache.meta[m] = o.meta[m];
+            }
+          } catch (e) {}
+          cacheLoaded = true;
+          if (cacheDirty) persistPlayerCache();
+        })
+        .catch(function () { cacheLoaded = true; if (cacheDirty) persistPlayerCache(); });
+    } catch (e) { cacheLoaded = true; }
+  })();
+
+  function persistPlayerCache() {
+    if (!mainDoc) return;                  /* 桌宠等子页面不要覆盖缓存 */
+    if (!cacheLoaded) return;              /* 等读回已有缓存再写，避免覆盖 */
+    if (persistTimer) return;
+    persistTimer = setTimeout(function () {
+      persistTimer = null;
+      try {
+        fetch(PLAYER_CACHE_URL + 'write?path=player/cache.json', {
+          method: 'POST', mode: 'no-cors',
+          body: JSON.stringify(playerCache)
+        }).catch(function () {});
+      } catch (e) {}
+    }, 400);
+  }
+
+  function rememberSong(sid, meta) {
+    if (!sid || !meta || !meta.name) return;
+    try {
+      var key = normTitle(meta.name) + '|' + normTitle(meta.artists || meta.artist || '');
+      playerCache.songIdMap[key] = { id: String(sid), at: Date.now() };
+      playerCache.meta[String(sid)] = {
+        name: meta.name, artists: meta.artists || meta.artist || '',
+        album: meta.album || '', cover: meta.cover || '',
+        durationMs: meta.durationMs || 0, at: Date.now()
+      };
+      var keys = Object.keys(playerCache.songIdMap);
+      if (keys.length > 80) {
+        keys.sort(function (a, b) {
+          return ((playerCache.songIdMap[a] && playerCache.songIdMap[a].at) || 0) -
+                 ((playerCache.songIdMap[b] && playerCache.songIdMap[b].at) || 0);
+        });
+        keys.slice(0, keys.length - 80).forEach(function (k) { delete playerCache.songIdMap[k]; });
+      }
+      var mkeys = Object.keys(playerCache.meta);
+      if (mkeys.length > 120) {
+        mkeys.sort(function (a, b) {
+          return ((playerCache.meta[a] && playerCache.meta[a].at) || 0) -
+                 ((playerCache.meta[b] && playerCache.meta[b].at) || 0);
+        });
+        mkeys.slice(0, mkeys.length - 120).forEach(function (k) { delete playerCache.meta[k]; });
+      }
+      cacheDirty = true;
+      persistPlayerCache();
+    } catch (e) {}
+  }
+
+  /* 宿主当前歌曲 id 线索（commentInfo/list 的 resourceId、vip-rights 的 song_id） */
+  var hostSongHint = { id: '', at: 0 };
+  var pendingXeapi = null;        /* { lines, at }：歌词响应先到、id 线索后到 */
+
+  function applyXeapiLines(sid, lines) {
+    if (!sid || !lines || !lines.length) return;
+    var rec = metaCache[sid] || {};
+    rec.lines = lines;
+    rec.lyricOk = true;
+    rec.lyricSource = 'xeapi';
+    rec.at = Date.now();
+    metaCache[sid] = rec;
+    /* 宿主请求的歌词 id 是当前歌曲最可靠的线索（playId 缺失时也能用） */
+    window.__NCM_LAST_LYRIC_ID__ = { id: String(sid), at: Date.now() };
+    mlog('宿主歌词(xeapi): ' + sid + ' → ' + lines.length + ' 行');
+  }
+
+  function acceptXeapiLyric(lines) {
+    if (!lines || !lines.length) return;
+    var now = Date.now();
+    if (hostSongHint.id && (now - hostSongHint.at) <= 5000) {
+      applyXeapiLines(hostSongHint.id, lines);
+    } else {
+      pendingXeapi = { lines: lines, at: now };
+    }
+  }
+
+  function noteHostSong(id) {
+    id = String(id || '');
+    if (!/^\d+$/.test(id)) return;
+    hostSongHint = { id: id, at: Date.now() };
+    if (pendingXeapi && (Date.now() - pendingXeapi.at) <= 5000) {
+      var p = pendingXeapi; pendingXeapi = null;
+      applyXeapiLines(id, p.lines);
+    }
+  }
+
+  /* playId 更新时（音频预加载回调）兜底认领 pending 歌词 */
+  window.__NCM_XEAPI_CLAIM__ = function (sid) {
+    if (!pendingXeapi) return;
+    if ((Date.now() - pendingXeapi.at) > 15000) { pendingXeapi = null; return; }
+    var p = pendingXeapi; pendingXeapi = null;
+    if (sid) applyXeapiLines(String(sid), p.lines);
+  };
 
   /* ★ 原生数据入口：宿主自己会请求 song/detail 与 song/lyric，
    *   顶层钩子把响应转到这里（必须在 player 闭包里，才能访问 metaCache/parseLrc）。 */
@@ -1394,9 +1638,28 @@
     if (!v || typeof v.blob !== 'string') return 0;
     var mDetail = url.match(/\/api\/song\/detail\?ids=\[(\d+)\]/);
     var mLyric = url.match(/\/api\/song\/lyric\?.*?[?&]id=(\d+)/);
+    var mXeapiLyric = url.indexOf('/xeapi/song/lyric') >= 0;
+    var mComment = url.indexOf('/xeapi/resource/commentInfo/list') >= 0;
+    var mVip = url.indexOf('/xeapi/vip-rights/emotion/audio/effect/get') >= 0;
     var o;
     try { o = JSON.parse(v.blob); } catch (e) { return 0; }
     if (o && o.code && o.code !== 200) return 0;    /* 405/406 限流 */
+
+    if (mComment || mVip) {
+      var hid = '';
+      try {
+        if (mComment && o && o.data && o.data[0] && o.data[0].resourceId) hid = String(o.data[0].resourceId);
+        if (mVip && o && o.data && o.data[0] && o.data[0].song_id) hid = String(o.data[0].song_id);
+      } catch (e) {}
+      if (hid) noteHostSong(hid);
+      return 1;
+    }
+
+    if (mXeapiLyric) {
+      var xl = lyricFromXeapi(o);
+      if (xl.length) acceptXeapiLyric(xl);
+      return 1;
+    }
 
     if (mDetail) {
       var sid = mDetail[1];
@@ -1411,6 +1674,7 @@
       rec.metaOk = true;
       rec.at = Date.now();
       metaCache[sid] = rec;
+      rememberSong(sid, rec);
       mlog('原生歌曲信息(拦截): ' + sid + ' → ' + rec.name + ' / ' + rec.artists);
       return 1;
     }
@@ -1420,19 +1684,28 @@
       /* 宿主刚为这首歌请求过歌词 → 这就是"当前歌曲"的强信号（零请求） */
       window.__NCM_LAST_LYRIC_ID__ = { id: sid2, at: Date.now() };
       var rec2 = metaCache[sid2] || {};
-      var lines = parseLrc(o && o.lrc && o.lrc.lyric);
-      if (o && o.tlyric && o.tlyric.lyric) lines = mergeTranslation(lines, o.tlyric.lyric);
-      rec2.lines = lines;
-      rec2.lyricOk = lines.length > 0;
-      rec2.at = Date.now();
-      metaCache[sid2] = rec2;
-      mlog('原生歌词(拦截): ' + sid2 + ' → ' + lines.length + ' 行，含翻译 ' +
-          lines.filter(function (l) { return l.translation; }).length + ' 行');
+      /* xeapi 是宿主界面用的数据源；已经有它就不要用 /api/song/lyric 覆盖 */
+      if (!(rec2.lyricSource === 'xeapi' && rec2.lines && rec2.lines.length)) {
+        var lines = lyricFromResponse(o);
+        rec2.lines = lines;
+        rec2.lyricOk = lines.length > 0;
+        rec2.lyricSource = 'api';
+        rec2.at = Date.now();
+        metaCache[sid2] = rec2;
+      }
+      mlog('原生歌词(拦截): ' + sid2 + ' → ' + ((rec2.lines || []).length) + ' 行');
       return 1;
     }
     return 0;
   }
-  function mlog(m) { try { if (window.ncm && window.ncm.log) window.ncm.log('info', m); } catch (e) {} }
+  /* 宿主对象在 window.__NCM__.ncm；window.ncm 只有 player/native，没有 log。
+   * 之前 mlog 查 window.ncm.log 永远取不到，诊断日志一直是静默的。 */
+  function mlog(m) {
+    try {
+      var h = (window.__NCM__ && window.__NCM__.ncm) || (window.ncm) || null;
+      if (h && typeof h.log === 'function') h.log('info', m);
+    } catch (e) {}
+  }
   window.__NCM_INGEST__ = ingestByUrl;
   window.__NCM_META__ = metaCache;
 
@@ -1500,16 +1773,12 @@
 
   var metaFailAt = {};    /* sid -> 上次失败时间（限流退避） */
 
-  function metaUsable(rec) {
-    return !!(rec && (rec.metaOk || (rec.lines && rec.lines.length)));
-  }
-
   /* ── 防频控 ───────────────────────────────────────────────────────────
    * 教训：快速连续切歌时，宿主自己会为每首都请求详情/歌词，我们如果也跟着请求，
    * 叠加起来会打到接口频控（实测 /api/song/detail → 406、/api/search/get → 405）。
    * 所以这里做三道闸：
-   *   1) 稳定闸：同一个 ID 连续稳定 ≥1.5s 才发请求（跳过切歌风暴）；
-   *   2) 全局节流：任意两次请求间隔 ≥1.2s；
+   *   1) 稳定闸：同一个 ID 连续稳定 ≥1.5s 才发自动请求（跳过切歌风暴）；
+   *   2) 全局节流：任意两次请求间隔 ≥1.2s（显式 refresh 用更短的 250ms）；
    *   3) 指数退避：命中频控后 30s → 60s → 120s → 300s。
    */
   var STABLE_MS = 1500;
@@ -1525,71 +1794,184 @@
     return Date.now() - seenSidAt;
   }
 
-  function requestAllowed() {
+  function requestAllowed(force) {
     var now = Date.now();
     if (lastFailGlobal && (now - lastFailGlobal) < backoffMs) return false;
-    if ((now - lastReqAt) < MIN_GAP_MS) return false;
+    if ((now - lastReqAt) < (force ? 250 : MIN_GAP_MS)) return false;
     lastReqAt = now;
     return true;
   }
 
+  /* ── 拉取管线：/api/v3/song/detail + /api/song/lyric ─────────────────
+   * 自动（tick/readLyric）与主动（ncm.player.refresh/fetchLyric/fetchSong）
+   * 共用同一套请求、去重与退避逻辑。 */
+  var pullInflight = {};
+
+  function applyMeta(sid, o) {
+    var s = (o && o.songs && o.songs[0]) || null;
+    if (!s) return false;
+    var rec = metaCache[sid] || {};
+    var ars = s.ar || s.artists || [];
+    var alb = s.al || s.album || {};
+    rec.name = s.name || rec.name || '';
+    rec.artists = ars.map(function (a) { return a.name; }).filter(Boolean).join('/') || rec.artists || '';
+    rec.album = alb.name || rec.album || '';
+    rec.cover = alb.picUrl || rec.cover || '';
+    rec.durationMs = s.dt || s.duration || rec.durationMs || 0;
+    rec.nativeId = s.id || rec.nativeId;
+    rec.metaOk = true;
+    rec.at = Date.now();
+    metaCache[sid] = rec;
+    rememberSong(sid, rec);
+    mlog('原生歌曲信息: ' + (rec.name || '?') + ' / ' + (rec.artists || '?'));
+    return true;
+  }
+
+  function applyLyric(sid, o) {
+    var rec = metaCache[sid] || {};
+    /* xeapi（宿主界面同源）已存在时不要让 /api/song/lyric 覆盖 */
+    if (rec.lyricSource === 'xeapi' && rec.lines && rec.lines.length) return true;
+    var lines = lyricFromResponse(o);
+    rec.lines = lines;
+    rec.lyricOk = lines.length > 0;
+    rec.lyricSource = 'api';
+    rec.at = Date.now();
+    metaCache[sid] = rec;
+    mlog('原生歌词: ' + lines.length + ' 行（含翻译 ' +
+        lines.filter(function (l) { return l.translation; }).length + ' 行）');
+    return lines.length > 0;
+  }
+
+  function startPull(sid, kind, url, apply) {
+    var key = sid + ':' + kind;
+    if (pullInflight[key]) return pullInflight[key];
+    var p = new Promise(function (resolve) {
+      nativeFetchJson(url, function (o) {
+        var ok = false;
+        try {
+          if (o && (!o.code || o.code === 200)) {
+            ok = !!apply(sid, o);
+          } else if (o && o.code) {
+            /* 频控（405/406）：指数退避，别把接口打死 */
+            metaFailAt[sid] = Date.now();
+            lastFailGlobal = Date.now();
+            backoffMs = Math.min(backoffMs * 2, 300000);
+            mlog('接口被频控（' + kind + ' code=' + o.code + '），退避 ' + Math.round(backoffMs / 1000) + 's');
+          }
+        } catch (e) {}
+        if (!ok) metaFailAt[sid] = Date.now();
+        resolve(ok);
+      });
+    }).then(function (ok) { delete pullInflight[key]; return ok; },
+            function () { delete pullInflight[key]; return false; });
+    pullInflight[key] = p;
+    return p;
+  }
+
+  /* opts: { meta, lyric, force } → Promise<boolean>（信息已就绪/请求已发起的结果） */
+  function pullTrack(sid, opts) {
+    opts = opts || {};
+    if (!sid) return Promise.resolve(false);
+    sid = String(sid);
+    var rec = metaCache[sid] || {};
+    var wantMeta = opts.meta !== false;
+    var wantLyric = opts.lyric !== false;
+    var force = !!opts.force;
+    var jobs = [];
+
+    var needM = wantMeta && !rec.metaOk;
+    var needL = wantLyric && !(rec.lines && rec.lines.length);
+
+    if (needM && pullInflight[sid + ':meta']) { jobs.push(pullInflight[sid + ':meta']); needM = false; }
+    if (needL && pullInflight[sid + ':lyric']) { jobs.push(pullInflight[sid + ':lyric']); needL = false; }
+
+    function settle() {
+      return jobs.length ? Promise.all(jobs).then(function () { return true; }, function () { return false; })
+                         : Promise.resolve(!needM && !needL);
+    }
+
+    if (!needM && !needL) return settle();
+
+    /* 单曲退避 / 全局退避：别在频控窗口里猛打 */
+    var failAt = metaFailAt[sid] || 0;
+    if (failAt && (Date.now() - failAt) < 20000) return settle();
+    if (!force && markSid(sid) < STABLE_MS) return settle();
+    if (!requestAllowed(force)) return settle();
+
+    if (needM) {
+      jobs.push(startPull(sid, 'meta',
+        'https://music.163.com/api/v3/song/detail?c=' + encodeURIComponent('[{"id":' + sid + '}]'),
+        applyMeta));
+    }
+    if (needL) {
+      jobs.push(startPull(sid, 'lyric',
+        'https://music.163.com/api/song/lyric?id=' + sid + '&lv=1&kv=1&tv=-1&yv=1',
+        applyLyric));
+    }
+    return settle().then(function () { return true; });
+  }
+
+  /* 自动路径（tick / 读取时调用）：非阻塞，仍受稳定闸/节流约束 */
   function ensureMeta(sid) {
     if (!sid) return;
-    var have = metaCache[sid];
-    if (metaUsable(have)) return;                       /* 已有可用数据 */
-    if (have && have.pending && (Date.now() - (have.at || 0)) < 8000) return;  /* 正在请求 */
-    var failAt = metaFailAt[sid] || 0;
-    if (failAt && (Date.now() - failAt) < 20000) return; /* 单曲退避 20s */
+    var rec = metaCache[sid] || {};
+    if (rec.metaOk && rec.lines && rec.lines.length) return;
+    pullTrack(sid, { meta: !rec.metaOk, lyric: !(rec.lines && rec.lines.length), force: false });
+  }
 
-    /* 稳定闸：刚切过来的歌先等它稳定，避免在切歌风暴里刷接口 */
-    if (markSid(sid) < STABLE_MS) return;
-    if (!requestAllowed()) return;
-
-    metaCache[sid] = { at: Date.now(), pending: true };
-
-    nativeFetchJson('https://music.163.com/api/v3/song/detail?c=' + encodeURIComponent('[{"id":' + sid + '}]'), function (o) {
-      var rec = metaCache[sid] || {};
-      try {
-        var s = (o && o.songs && o.songs[0]) || null;
-        if (s) {
-          var ars = s.ar || s.artists || [];
-          var alb = s.al || s.album || {};
-          rec.name = s.name || '';
-          rec.artists = ars.map(function (a) { return a.name; }).filter(Boolean).join('/');
-          rec.album = alb.name || '';
-          rec.cover = alb.picUrl || '';
-          rec.durationMs = s.dt || s.duration || 0;
-          rec.nativeId = s.id;
-          rec.metaOk = true;
-        }
-      } catch (e) {}
-      metaCache[sid] = rec;
-      mlog('原生歌曲信息: ' + (rec.name || '?') + ' / ' + (rec.artists || '?'));
+  /* 显式主动拉取（ncm.player.refresh / fetchSong / fetchLyric 用） */
+  function fetchSongInfo(sid) {
+    sid = String(sid || resolveTrustedId() || '');
+    if (!sid) return Promise.resolve(null);
+    return pullTrack(sid, { meta: true, lyric: false, force: true }).then(function () {
+      return metaCache[sid] || null;
     });
-
-    nativeFetchJson('https://music.163.com/api/song/lyric?id=' + sid + '&lv=1&kv=1&tv=-1&yv=1',
-      function (o) {
-        var rec = metaCache[sid] || {};
-        try {
-          var lines = parseLrc(o && o.lrc && o.lrc.lyric);
-          if (o && o.tlyric && o.tlyric.lyric) lines = mergeTranslation(lines, o.tlyric.lyric);
-          rec.lines = lines;
-          rec.lyricOk = lines.length > 0;
-        } catch (e) { rec.lines = []; }
-        rec.pending = false;
-        if (o && o.code && o.code !== 200) {
-          /* 频控（405/406）：指数退避，别把接口打死 */
-          metaFailAt[sid] = Date.now();
-          lastFailGlobal = Date.now();
-          backoffMs = Math.min(backoffMs * 2, 300000);
-          mlog("歌词被频控（code=" + o.code + "），退避 " + Math.round(backoffMs / 1000) + "s");
-        } else if (!rec.lyricOk) {
-          metaFailAt[sid] = Date.now();
-        }
-        metaCache[sid] = rec;
-        mlog("原生歌词: " + ((rec.lines || []).length) + " 行（含翻译 " +
-            (rec.lines || []).filter(function (l) { return l.translation; }).length + " 行）");
+  }
+  function fetchLyricInfo(sid) {
+    sid = String(sid || resolveTrustedId() || '');
+    if (!sid) return Promise.resolve({ songId: '', lines: [], source: 'none' });
+    return pullTrack(sid, { meta: false, lyric: true, force: true }).then(function () {
+      var rec = metaCache[sid] || {};
+      var lines = (rec.lines || []).map(function (l) {
+        var o = { t: l.startMs / 1000, startMs: l.startMs, text: l.text, translation: l.translation || '' };
+        if (l.words && l.words.length) o.words = l.words;
+        return o;
       });
+      return { songId: sid, lines: lines, source: lines.length ? 'native' : 'none' };
+    });
+  }
+  var refreshPromise = null, refreshAt = 0;
+  function refreshTrack() {
+    var now = Date.now();
+    if (refreshPromise && (now - refreshAt) < 800) return refreshPromise;
+    refreshAt = now;
+    var sid = String(resolveTrustedId() || '');
+    if (!sid) { refreshPromise = Promise.resolve(snapshot()); return refreshPromise; }
+    var rec = metaCache[sid] || {};
+    if (rec.lines && rec.lines.length) {
+      refreshPromise = pullTrack(sid, { meta: true, lyric: false, force: true }).then(function () {
+        return snapshot();
+      }, function () { return snapshot(); });
+      return refreshPromise;
+    }
+    /* 宿主自己的 xeapi 歌词通常随切歌立即到达；优先等它（≤900ms），
+     * 等不到再退回 /api/song/lyric（避免用另一个版本覆盖界面歌词）。 */
+    var started = Date.now();
+    refreshPromise = new Promise(function (resolve) {
+      (function poll() {
+        var r = metaCache[sid] || {};
+        if (r.lines && r.lines.length) {
+          resolve(pullTrack(sid, { meta: true, lyric: false, force: true }));
+          return;
+        }
+        if (Date.now() - started > 900) {
+          resolve(pullTrack(sid, { meta: true, lyric: true, force: true }));
+          return;
+        }
+        setTimeout(poll, 100);
+      })();
+    }).then(function () { return snapshot(); }, function () { return snapshot(); });
+    return refreshPromise;
   }
 
   /* DOM 里的歌词（只有渲染过歌词视图才存在） */
@@ -1674,14 +2056,46 @@
       return lastLy.id;
     }
     if (dom.name) {
+      /* ★ 本机缓存优先：应用重启后若处于暂停状态，宿主不发 playId，
+       *   搜索接口又可能 405。用「歌名+歌手」命中上次记住的 songId，
+       *   并先用上次的元信息（含封面）顶上。 */
+      var ck = normTitle(dom.name) + '|' + normTitle(dom.artist || '');
+      var cm = playerCache.songIdMap[ck];
+      if (cm && cm.id) {
+        var cmid = String(cm.id);
+        var cached = playerCache.meta[cmid] || null;
+        var mc = metaCache[cmid] || {};
+        if (cached && cached.name && !mc.metaOk) {
+          mc.name = mc.name || cached.name;
+          mc.artists = mc.artists || cached.artists || '';
+          mc.album = mc.album || cached.album || '';
+          mc.cover = mc.cover || cached.cover || '';
+          mc.durationMs = mc.durationMs || cached.durationMs || 0;
+          mc.metaOk = true;
+          mc.fromCache = true;
+          metaCache[cmid] = mc;
+        }
+        ensureMeta(cmid);
+        /* 重启时被拦截的宿主 xeapi 歌词此时才能归到这首歌 */
+        try { if (window.__NCM_XEAPI_CLAIM__) window.__NCM_XEAPI_CLAIM__(cmid); } catch (e) {}
+        trustedId = cmid;
+        return cmid;
+      }
+
       var key = dom.name + '|' + (dom.artist || '');
       var found = searchTried[key];
       if (found !== undefined) {
         if (found) ensureMeta(found);
+        if (found) { try { if (window.__NCM_XEAPI_CLAIM__) window.__NCM_XEAPI_CLAIM__(found); } catch (e) {} }
         trustedId = found || '';
         return trustedId;
       }
-      searchSongId(dom.name, function (id) { if (id) ensureMeta(id); }, dom.artist);
+      searchSongId(dom.name, function (id) {
+        if (id) {
+          ensureMeta(id);
+          try { if (window.__NCM_XEAPI_CLAIM__) window.__NCM_XEAPI_CLAIM__(id); } catch (e) {}
+        }
+      }, dom.artist);
     }
     trustedId = '';
     return '';
@@ -1693,6 +2107,7 @@
     var meta = sid ? metaCache[sid] : null;
 
     if (meta && (meta.name || meta.artists)) {
+      rememberSong(sid, meta);
       return {
         id: parseInt(sid, 10) || 0,
         name: meta.name || dom.name,
@@ -1706,23 +2121,57 @@
     return dom;
   }
 
-  /* 歌词缓存：NCM 只在「歌词视图」里渲染 .line[data-time]。
-   * 迷你播放条模式下 DOM 里根本没有歌词节点，所以一旦看到过就按歌曲缓存起来，
-   * 下次即使没打开歌词页也能继续推送（插件需要这个）。 */
+  /* 歌词缓存：NCM 只在「歌词视图」里渲染 .line[data-time]，且切歌瞬间 DOM 还是
+   * 上一首的歌词。所以：
+   *   1) 原生拉取（/api/song/lyric，过滤空行后与界面行数一致）优先；
+   *   2) DOM 仅在确认已跟随当前歌曲刷新后才采信（签名不变则视为上一首残留）；
+   *   3) 最后才是本曲的历史 DOM 缓存。 */
   var lyricCache = {};
+  var domLyricState = { sid: '', sig: '' };
 
-  function readLyric() {
-    var sid = currentSongId();
+  function lyricSig(lines) {
+    if (!lines || !lines.length) return '';
+    var a = lines[0], b = lines[lines.length - 1];
+    return lines.length + '|' + (a ? (a.t + '|' + a.text) : '') + '|' + (b ? (b.t + '|' + b.text) : '');
+  }
+
+  function normTxt(s) { return String(s || '').replace(/\s+/g, ''); }
+
+  /* xeapi 解析出的行 vs DOM 显示的行：行数/文本一致才算同一版本 */
+  function lyricsSimilar(metaLines, domLines) {
+    if (!metaLines || !domLines || metaLines.length !== domLines.length) return false;
+    for (var i = 0; i < metaLines.length; i++) {
+      if (normTxt(metaLines[i].text) !== normTxt(domLines[i].text)) return false;
+    }
+    return true;
+  }
+
+  function lineIndexAt(lines, tSec) {
+    var idx = -1;
+    if (!lines || !lines.length || typeof tSec !== 'number' || tSec < 0) return idx;
+    for (var i = 0; i < lines.length; i++) {
+      if (lines[i].t <= tSec + 0.3) idx = i; else break;
+    }
+    return idx;
+  }
+
+  function readLyric(sidOverride) {
+    var sid = String(
+      (sidOverride !== undefined && sidOverride !== null && String(sidOverride) !== '' && String(sidOverride) !== '0')
+        ? sidOverride : (resolveTrustedId() || ''));
     if (sid) ensureMeta(sid);
 
-    /* 1) DOM 优先：只有渲染过歌词视图才有 .line[data-time]，但它的"当前行"最准 */
-    var box = document.querySelector('.area.lyric-mode') || document.querySelector('[class*=lyric]');
-    var lines = [];
-    var index = -1;
+    var pr = window.__NCM_PROGRESS__;
+    var tSec = pr && typeof pr.playedTime === 'number' ? pr.playedTime : -1;
+    var meta = sid ? metaCache[sid] : null;
 
+    /* ── DOM 歌词（只采信已跟随当前歌曲刷新的内容） ── */
+    var box = document.querySelector('.area.lyric-mode') || document.querySelector('[class*=lyric]');
+    var domLines = [];
+    var domIndex = -1;
     if (box) {
       var els = Array.prototype.slice.call(box.querySelectorAll('.line[data-time]'));
-      lines = els.map(function (el) {
+      domLines = els.map(function (el) {
         /* 每行是**两个 <p>**：p[0]=原文，p[1]=翻译（innerText 会把它们拼成一行） */
         var ps = el.querySelectorAll('p');
         var text = ps.length ? (ps[0].innerText || ps[0].textContent || '').trim() : '';
@@ -1740,43 +2189,67 @@
           var d = Math.abs((rr.top + rr.height / 2) - mid);
           if (d < bestD) { bestD = d; best = i; }
         });
-        index = best;
+        domIndex = best;
       }
     }
 
-    if (lines.length) {
-      if (sid) lyricCache[sid] = { lines: lines, at: Date.now() };
-      return { lines: lines, index: index, current: index >= 0 ? lines[index] : null, cached: false, source: 'dom' };
+    var domFresh = false;
+    if (domLines.length) {
+      var sig = lyricSig(domLines);
+      var stale = !!(sid && domLyricState.sid && domLyricState.sid !== sid && domLyricState.sig === sig);
+      if (!stale) {
+        domFresh = true;
+        domLyricState = { sid: sid || '', sig: sig };
+        if (sid) lyricCache[sid] = { lines: domLines, at: Date.now() };
+      }
     }
 
-    /* 2) 原生歌词：从 song/lyric 拉取并解析（不需要界面渲染） */
-    var meta = sid ? metaCache[sid] : null;
-    if (meta && meta.lines && meta.lines.length) {
-      var pr = window.__NCM_PROGRESS__;
-      var t = pr && typeof pr.playedTime === 'number' ? pr.playedTime : -1;
-      var idx = -1;
-      if (t >= 0) {
-        for (var k = 0; k < meta.lines.length; k++) {
-          if (meta.lines[k].startMs <= t * 1000 + 300) idx = k; else break;
+    function fromNative(lines, source) {
+      var conv = lines.map(function (l) {
+        var o = { t: l.startMs / 1000, text: l.text, translation: l.translation || '' };
+        if (l.words && l.words.length) {
+          o.words = l.words.map(function (w) {
+            return { t: w.startMs / 1000, endT: w.endMs / 1000, text: w.text };
+          });
         }
-      }
-      var conv = meta.lines.map(function (l) {
-        return { t: l.startMs / 1000, text: l.text, translation: l.translation };
+        return o;
       });
-      return { lines: conv, index: idx, current: idx >= 0 ? conv[idx] : null, cached: true, source: 'native' };
+      var ni = lineIndexAt(conv, tSec);
+      return { lines: conv, index: ni, current: ni >= 0 ? conv[ni] : null, cached: true, source: source };
     }
 
-    /* 3) 兜底：之前从 DOM 观察到的缓存 */
-    if (sid && lyricCache[sid] && (Date.now() - lyricCache[sid].at) < 30 * 60 * 1000) {
-      var cached = lyricCache[sid].lines;
-      var pr2 = window.__NCM_PROGRESS__;
-      var idx2 = -1;
-      if (pr2 && typeof pr2.playedTime === 'number') {
-        for (var j = 0; j < cached.length; j++) {
-          if (cached[j].t <= pr2.playedTime + 0.3) idx2 = j; else break;
+    function fromDom(lines, source) {
+      var di = domIndex;
+      if (di < 0) di = lineIndexAt(lines, tSec);
+      return { lines: lines, index: di, current: di >= 0 ? lines[di] : null, cached: source !== 'dom', source: source };
+    }
+
+    /* 1) 宿主 xeapi 歌词（与界面同源）。若界面 DOM 同时可得，交叉验证；
+     *    不一致时以界面为准并修正缓存。 */
+    if (meta && meta.lyricSource === 'xeapi' && meta.lines && meta.lines.length) {
+      if (domFresh && !lyricsSimilar(meta.lines, domLines)) {
+        if (sid) {
+          meta.lines = domLines.map(function (d) {
+            return { startMs: Math.round((d.t || 0) * 1000), text: d.text, translation: d.translation || '' };
+          });
+          meta.lyricSource = 'dom';
+          meta.lyricOk = true;
+          metaCache[sid] = meta;
         }
+        return fromDom(domLines, 'dom');
       }
-      return { lines: cached, index: idx2, current: idx2 >= 0 ? cached[idx2] : null, cached: true, source: 'dom-cache' };
+      return fromNative(meta.lines, 'xeapi');
+    }
+
+    /* 2) 界面 DOM（非过期） */
+    if (domFresh) return fromDom(domLines, 'dom');
+
+    /* 3) 我们自己通过 /api/song/lyric 拉到的（归一化）歌词 */
+    if (meta && meta.lines && meta.lines.length) return fromNative(meta.lines, 'native');
+
+    /* 4) 兜底：本曲历史 DOM 缓存 */
+    if (sid && lyricCache[sid] && (Date.now() - lyricCache[sid].at) < 30 * 60 * 1000) {
+      return fromDom(lyricCache[sid].lines, 'dom-cache');
     }
 
     return { lines: [], index: -1, current: null, cached: false, source: 'none' };
@@ -1821,11 +2294,25 @@
     return pick;
   }
 
-  /* 把封面 URL 的 thumbnail=NyN 改成目标尺寸（CDN 支持，实测 600y600 可用） */
+  /* 把封面 URL 的 thumbnail=NyN 改成目标尺寸（CDN 支持，实测 600y600 可用）
+   * ★ 主动拉取：优先用当前歌曲元信息里的封面（切歌后立刻是新歌的封面），
+   *   否则才退回 DOM 里 img 的地址（可能滞后一拍）。
+   *   meta 封面是裸 CDN 地址，需要用 orpheus://cache/? 包裹才能被页面同源读取
+   *   （canvas 才能 drawImage/toDataURL，实测可用）。 */
   function coverUrlAt(size) {
-    var s = readCover();
-    if (!s) return '';
     var n = parseInt(size, 10) || 600;
+    var s = '';
+    var sid = resolveTrustedId();
+    var meta = sid ? metaCache[sid] : null;
+    if (meta && meta.cover) s = meta.cover;
+    if (!s) s = readCover();
+    if (!s) return '';
+    if (s.indexOf('orpheus://cache/?') === 0) {
+      return s.replace(/thumbnail=\d+y\d+/, 'thumbnail=' + n + 'y' + n);
+    }
+    if (s.indexOf('music.126.net') >= 0) {
+      return 'orpheus://cache/?' + s + (s.indexOf('?') >= 0 ? '&' : '?') + 'param=' + n + 'y' + n;
+    }
     return s.replace(/thumbnail=\d+y\d+/, 'thumbnail=' + n + 'y' + n);
   }
 
@@ -1843,7 +2330,8 @@
 
   function snapshot() {
     var song = readSong();
-    var lyric = readLyric();
+    /* ★ 歌词与歌曲元信息用**同一个** songId，避免"界面 A 歌、歌词 B 歌" */
+    var lyric = readLyric(song && song.id ? song.id : undefined);
     var cover = (song && song.cover) || readCover();
     if (overrides.lyric) {
       try {
@@ -1863,6 +2351,8 @@
     var snap = snapshot();
     var k1 = snap.song.name + '|' + snap.song.artist;
     if (snap.song.name && k1 !== last.songKey) { last.songKey = k1; emit('song', snap.song); }
+    var sid = String(snap.song.id || '');
+    if (sid && sid !== last.trackId) { last.trackId = sid; emit('track', { id: snap.song.id, song: snap.song }); }
     var k2 = snap.lyric.lines.length + ':' + (snap.lyric.lines[0] ? snap.lyric.lines[0].text : '');
     if (snap.lyric.lines.length && k2 !== last.lyricKey) { last.lyricKey = k2; emit('lyric', snap.lyric); }
     if (snap.lyric.index !== last.lineIdx) {
@@ -1878,7 +2368,21 @@
     off: function (evt, fn) { var a = listeners[evt] || []; var i = a.indexOf(fn); if (i >= 0) a.splice(i, 1); return api; },
     override: function (o) { overrides = { lyric: (o && o.lyric) || null, cover: (o && o.cover) || null }; return api; },
     getCoverURL: coverUrlAt,
-    debug: function () { var s = snapshot(); return { mode: s.mode, name: s.song.name, artist: s.song.artist, album: s.song.album, lines: s.lyric.lines.length, idx: s.lyric.index, cover: s.cover }; }
+    /* ★ 主动扩展 API（切歌时主动拉取歌词/封面，不再全靠 DOM 或被动等待） */
+    songId: function () { return resolveTrustedId() || ''; },
+    /** 主动拉取当前歌曲的元信息+歌词并返回最新快照；切歌时可 await */
+    refresh: refreshTrack,
+    /** 拉取指定（或当前）歌曲的元信息 → Promise<meta> */
+    fetchSong: fetchSongInfo,
+    /** 拉取指定（或当前）歌曲的歌詞（已归一化）→ Promise<{songId, lines, source}> */
+    fetchLyric: fetchLyricInfo,
+    /** 拉取当前歌曲的封面 URL（meta 优先，orpheus://cache 包裹，size 可调）→ Promise<string> */
+    fetchCover: function (size) {
+      var sid = String(resolveTrustedId() || '');
+      var p = sid ? pullTrack(sid, { meta: true, lyric: false, force: false }) : Promise.resolve(false);
+      return p.then(function () { return coverUrlAt(size); });
+    },
+    debug: function () { var s = snapshot(); return { mode: s.mode, name: s.song.name, artist: s.song.artist, album: s.song.album, lines: s.lyric.lines.length, idx: s.lyric.index, cover: s.cover, source: s.lyric.source }; }
   };
 
   window.ncm = window.ncm || {};
@@ -1936,6 +2440,13 @@
             if (pidx === 0) {
               window.__NCM_AUDIO__ = rec;
               window.__NCM_TRACK_AT__ = Date.now();
+              /* 若 xeapi 歌词先于 playId 到达，这里用当前 playId 认领 */
+              try {
+                if (window.__NCM_XEAPI_CLAIM__ && prm.curPlayId) {
+                  var cid = String(prm.curPlayId).split('_')[0];
+                  if (/^\d+$/.test(cid)) window.__NCM_XEAPI_CLAIM__(cid);
+                }
+              } catch (e) {}
             } else {
               window.__NCM_AUDIO_NEXT__ = rec;
             }

@@ -4,8 +4,10 @@
  * 端点：
  *   GET  /events   Server-Sent Events 流，推送 event: nowplaying / data: <JSON>
  *   GET  /cover    当前封面图片（内容类型原样返回，本地缓存）
+ *   GET  /lyric    当前歌曲完整歌词 JSON（随切歌由页面插件更新，扩展端点）
  *   POST /publish  页面插件推送上来的快照 JSON（仅回环访问）
  *   POST /cover    页面插件推送上来的封面字节（仅回环访问，?type=image/jpeg）
+ *   POST /lyric    页面插件推送上来的完整歌词 JSON（仅回环访问）
  *
  * 为什么服务端放在原生：页面 JS 没有监听端口的能力，只有原生能做 TCP 服务。
  * 页面插件负责"采集 + 推送"，原生负责"扇出给局域网客户端"。
@@ -39,6 +41,8 @@ static char             *g_snapshot = NULL;      /* 最近一次快照 JSON */
 static unsigned char    *g_cover = NULL;
 static int               g_cover_len = 0;
 static char              g_cover_type[64] = "image/jpeg";
+static char             *g_lyric = NULL;         /* 最近一次完整歌词 JSON（扩展） */
+static int               g_lyric_len = 0;
 
 static SOCKET            g_clients[16];
 static int               g_client_count = 0;
@@ -220,6 +224,7 @@ static void send_simple(SOCKET s, int code, const char *ctype, const char *body,
     char hdr[320];
     int n = sprintf_s(hdr, sizeof(hdr),
                       "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %d\r\n"
+                      "Cache-Control: no-store\r\n"
                       "Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
                       code, code == 200 ? "OK" : (code == 204 ? "No Content" : "Error"),
                       ctype, blen);
@@ -270,13 +275,31 @@ static void handle_conn(SOCKET s)
         char hdr[320];
         int n = sprintf_s(hdr, sizeof(hdr),
                           "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %d\r\n"
-                          "Cache-Control: max-age=86400\r\n"
+                          "Cache-Control: no-store\r\n"
                           "Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
                           type, len);
         send(s, hdr, n, 0);
         send(s, (const char *)copy, len, 0);
         free(copy);
         closesocket(s);
+        return;
+    }
+
+    /* ── GET /lyric：当前歌曲完整歌词（扩展端点；随切歌更新） ── */
+    if (is_get && strstr(buf, "GET /lyric")) {
+        EnterCriticalSection(&g_lock);
+        int len = g_lyric_len;
+        char *copy = NULL;
+        if (len > 0 && g_lyric) {
+            copy = (char *)malloc((size_t)len + 1);
+            if (copy) { memcpy(copy, g_lyric, (size_t)len); copy[len] = 0; }
+        }
+        LeaveCriticalSection(&g_lock);
+
+        if (!copy) { send_simple(s, 204, "application/json; charset=utf-8", "", 0); return; }
+
+        send_simple(s, 200, "application/json; charset=utf-8", copy, len);
+        free(copy);
         return;
     }
 
@@ -346,6 +369,24 @@ static void handle_conn(SOCKET s)
             strcpy_s(g_cover_type, sizeof(g_cover_type), type);
             LeaveCriticalSection(&g_lock);
             ncm_trace("bcast: 封面已更新（%d 字节，%s）", got, type);
+            free(payload);
+            send_simple(s, 204, "text/plain", "", 0);
+            return;
+        }
+
+        if (strstr(buf, "POST /lyric")) {
+            EnterCriticalSection(&g_lock);
+            if (g_lyric) { free(g_lyric); g_lyric = NULL; g_lyric_len = 0; }
+            if (got > 0) {
+                g_lyric = (char *)malloc((size_t)got + 1);
+                if (g_lyric) {
+                    memcpy(g_lyric, payload, (size_t)got);
+                    g_lyric[got] = 0;
+                    g_lyric_len = got;
+                }
+            }
+            LeaveCriticalSection(&g_lock);
+            ncm_trace("bcast: 完整歌词已更新（%d 字节）", got);
             free(payload);
             send_simple(s, 204, "text/plain", "", 0);
             return;
@@ -462,6 +503,11 @@ int ncm_bcast_port(void) { return g_active_port; }
  * 而 SSE 是网络事件，不受该限制。 */
 void ncm_bcast_notify_reload(void)
 {
+    /* ★ 只有 Main 进程调用过 ncm_bcast_start() 并初始化 g_lock。
+     *   插件目录变更时所有角色进程都会执行到这里；非 Main 进程若直接
+     *   EnterCriticalSection(&g_lock) 会踩未初始化的临界区，实测会让
+     *   Renderer/Utility/GPU 全部崩溃（改插件文件触发热重载时必现）。 */
+    if (!g_inited) return;
     char msg[128];
     int n = sprintf_s(msg, sizeof(msg), "event: reload\ndata: {\"at\":%lu}\n\n",
                       (unsigned long)GetTickCount());
@@ -482,6 +528,7 @@ void ncm_bcast_notify_reload(void)
 void ncm_bcast_raw(const char *frame, int len)
 {
     if (!frame || len <= 0) return;
+    if (!g_inited) return;      /* 非 Main 进程没有初始化 g_lock */
     EnterCriticalSection(&g_lock);
     for (int i = g_client_count - 1; i >= 0; i--) {
         if (send(g_clients[i], frame, len, 0) <= 0) {
